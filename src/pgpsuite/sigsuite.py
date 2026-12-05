@@ -50,8 +50,10 @@ def _issuer(value):
 
 
 def canonical_signature(raw):
-    """Serialize a signature packet into the bytes an archive compares."""
-    return json.dumps(raw, ensure_ascii=True).encode("ascii")
+    """Serialize a signature packet into the sorted, compact bytes archives compare."""
+    return json.dumps(
+        raw, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
 
 
 def digest_of(raw):
@@ -98,7 +100,7 @@ def parse_signature(raw):
     }:
         raise ValueError(ERROR)
     version = _int(sig["version"], 0, 99)
-    if version not in (4, 5):
+    if version not in VERSIONS:
         raise ValueError(ERROR)
     sig_type = _text(sig["type"], 16)
     if sig_type not in SIG_TYPES:
@@ -148,10 +150,11 @@ def check_subpackets(state):
             raise ValueError(ERROR)
         entries.append({"type": kind, "value": _text(item["value"], 64)})
     kinds = [item["type"] for item in entries]
-    if kinds != sorted(kinds):
+    if kinds != sorted(kinds) or len(set(kinds)) != len(kinds):
         raise ValueError(ERROR)
-    if REQUIRED_SUBPACKETS[0] not in kinds:
-        raise ValueError(ERROR)
+    for required in REQUIRED_SUBPACKETS:
+        if required not in kinds:
+            raise ValueError(ERROR)
     out = dict(state)
     out["subpackets"] = entries
     out["state"] = "subpackets"
@@ -171,7 +174,7 @@ def check_key(state):
     if algo not in KEY_ALGOS:
         raise ValueError(ERROR)
     bits = _int(key["bits"], 256, 16384)
-    if bits < 1024:
+    if bits < MIN_BITS[algo]:
         raise ValueError(ERROR)
     created = _int(key["created"], 0, 10**10)
     expires = _int(key["expires"], 0, 10**11)
@@ -179,7 +182,7 @@ def check_key(state):
         raise ValueError(ERROR)
     if expires and expires <= created:
         raise ValueError(ERROR)
-    if expires and state["created"] > expires:
+    if expires and state["created"] >= expires:
         raise ValueError(ERROR)
     out = dict(state)
     out["key"] = {
@@ -203,6 +206,8 @@ def judge_suite(state, policy=DEFAULT_POLICY, now=0):
     now = _int(now, 0, 10**11)
     created = state["created"]
     expires = state["expires"]
+    if now < created:
+        raise ValueError(ERROR)
     if now - created > MAX_AGE:
         raise ValueError(ERROR)
     if expires and now >= created + expires:
@@ -213,13 +218,19 @@ def judge_suite(state, policy=DEFAULT_POLICY, now=0):
     if pubkey == "eddsa" and hash_name not in EDDSA_HASHES:
         raise ValueError(ERROR)
     if policy == "strict":
-        if hash_name not in STRICT_HASH + ("sha1",):
+        if hash_name not in STRICT_HASH:
             raise ValueError(ERROR)
         if pubkey not in STRICT_KEYS:
             raise ValueError(ERROR)
         if bits < STRICT_BITS[pubkey]:
             raise ValueError(ERROR)
-    weak = hash_name not in STRICT_HASH
+    # Weak when any of digest strength, algorithm family or bit length is below
+    # the strong bar; a strict pass therefore never carries the weak mark.
+    weak = (
+        hash_name not in STRICT_HASH
+        or pubkey == "dsa"
+        or bits < STRICT_BITS[pubkey]
+    )
     out = dict(state)
     out["weak"] = weak
     out["policy"] = policy
@@ -234,7 +245,7 @@ def _refuse(stage, reason):
         "state": "rejected",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES[: STAGES.index(stage)]),
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "issuer": "",
         "suite": "",
         "weak": False,
